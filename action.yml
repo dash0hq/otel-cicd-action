@@ -30,6 +30,14 @@ inputs:
     description: Disable TLS certificate verification for the OTLP exporter. This is insecure and should only be used with trusted endpoints.
     required: false
     default: "false"
+  errorType:
+    description: Value of the error.type attribute on the pipeline run span when the run failed, replacing the GitHub conclusion. Ignored when the run did not fail.
+    required: false
+    default: ""
+  errorDescription:
+    description: Status description of the pipeline run span when the run failed. Ignored when the run did not fail.
+    required: false
+    default: ""
 outputs:
   traceId:
     description: The OpenTelemetry Trace ID of the root span

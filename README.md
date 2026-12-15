@@ -132,6 +132,45 @@ be added to the runner's trust store, set `otlpInsecureSkipVerify` to `true`:
 This disables certificate verification for the OTLP exporter connection and makes it vulnerable to
 man-in-the-middle attacks. Only use it with a trusted internal endpoint.
 
+### Classifying a failed run
+
+By default, a failed run sets `error.type` on the pipeline run span to the GitHub conclusion (`failure`, `timed_out` or `startup_failure`).
+When an earlier job knows the failure class better, pass it with `errorType` and a human-readable message with `errorDescription`.
+Following the OpenTelemetry [recording errors](https://opentelemetry.io/docs/specs/semconv/general/recording-errors/) conventions, `errorType` replaces the
+[`error.type`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/) attribute and `errorDescription` becomes the span status description.
+Both apply to the pipeline run span only, and only when the run failed. Job and step spans keep the conclusion.
+
+```yaml
+jobs:
+  build:
+    # ... existing code
+  classify:
+    if: failure()
+    needs: [build]
+    runs-on: ubuntu-latest
+    outputs:
+      type: ${{ steps.classify.outputs.type }}
+      description: ${{ steps.classify.outputs.description }}
+    steps:
+      - id: classify
+        run: |
+          echo "type=flaky_test" >> "$GITHUB_OUTPUT"
+          echo "description=Integration tests failed on a known flaky test" >> "$GITHUB_OUTPUT"
+  otel-cicd-action:
+    if: always()
+    needs: [build, classify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Export workflow
+        uses: dash0hq/otel-cicd-action@v4
+        with:
+          otlpEndpoint: grpc://ingress.eu-west-1.aws.dash0.com:4317
+          otlpHeaders: ${{ secrets.OTLP_HEADERS }}
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          errorType: ${{ needs.classify.outputs.type }}
+          errorDescription: ${{ needs.classify.outputs.description }}
+```
+
 ### Action Inputs
 
 | name                   | description                                                                                                              | required | default                               | example                                                           |
@@ -143,6 +182,8 @@ man-in-the-middle attacks. Only use it with a trusted internal endpoint.
 | runId                  | Workflow Run ID to Export                                                                                                | false    | env.GITHUB_RUN_ID                     | `${{ github.event.workflow_run.id }}`                             |
 | extraAttributes        | Extra resource attributes to add to each span                                                                            | false    |                                       | `extra.attribute=1,key2=value2`                                   |
 | otlpInsecureSkipVerify | Disable TLS certificate verification for the OTLP exporter. Only use this with trusted endpoints.                        | false    | `false`                               | `true`                                                            |
+| errorType              | `error.type` of the pipeline run span when the run failed, replacing the conclusion. Ignored otherwise                    | false    |                                       | `flaky_test`                                                      |
+| errorDescription       | Status description of the pipeline run span when the run failed. Ignored otherwise                                        | false    |                                       | `Integration tests failed on a known flaky test`                  |
 
 ### Action Outputs
 

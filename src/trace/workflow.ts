@@ -19,13 +19,14 @@ import {
   CICD_PIPELINE_RUN_STATE_VALUE_PENDING,
 } from "@opentelemetry/semantic-conventions/incubating";
 import { traceJob } from "./job";
-import { recordConclusion } from "./status";
+import { type ErrorClassification, recordConclusion } from "./status";
 
 function traceWorkflowRun(
   workflowRun: components["schemas"]["workflow-run"],
   jobs: components["schemas"]["job"][],
   jobAnnotations: Record<number, components["schemas"]["check-annotation"][]>,
-  prLabels: Record<number, string[]>
+  prLabels: Record<number, string[]>,
+  errorClassification: ErrorClassification = {}
 ) {
   const tracer = trace.getTracer("otel-cicd-action");
 
@@ -39,7 +40,7 @@ function traceWorkflowRun(
     // https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/#pipeline-run
     { attributes, kind: SpanKind.SERVER, root: true, startTime },
     (rootSpan) => {
-      recordConclusion(rootSpan, workflowRun.conclusion);
+      recordConclusion(rootSpan, workflowRun.conclusion, errorClassification);
 
       // "Queued" span represent the time between the workflow has been started_at and
       // the first job has been picked up by a runner. Jobs are not guaranteed to be

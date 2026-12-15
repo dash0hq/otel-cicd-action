@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the `errorType` and `errorDescription` inputs to classify a failed run on the pipeline run span:
+  `errorType` replaces the conclusion as `error.type` and `errorDescription` sets the span status description.
+  Both are ignored when the run did not fail.
+
 ## [4.2.0] - 2026-09-18
 
 ### Changed
