@@ -36078,10 +36078,12 @@ const errorConclusions = new Set(["failure", "timed_out", "startup_failure"]);
  * status is set to Error (with error.type) when the run failed, and left unset otherwise.
  * https://opentelemetry.io/docs/specs/semconv/general/recording-errors/
  */
-function recordConclusion(span, conclusion) {
+function recordConclusion(span, conclusion, classification = {}) {
     if (conclusion && errorConclusions.has(conclusion)) {
-        span.setStatus({ code: SpanStatusCode.ERROR });
-        span.setAttribute(ATTR_ERROR_TYPE, conclusion);
+        span.setStatus(classification.description
+            ? { code: SpanStatusCode.ERROR, message: classification.description }
+            : { code: SpanStatusCode.ERROR });
+        span.setAttribute(ATTR_ERROR_TYPE, classification.type || conclusion);
     }
 }
 
@@ -36213,7 +36215,7 @@ function annotationsToAttributes(annotations) {
     return attributes;
 }
 
-function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
+function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, errorClassification = {}) {
     const tracer = trace.getTracer("otel-cicd-action");
     const startTime = new Date(workflowRun.run_started_at ?? workflowRun.created_at);
     const attributes = workflowRunToAttributes(workflowRun, prLabels);
@@ -36222,7 +36224,7 @@ function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
     // the job and step spans below — SHOULD be INTERNAL, which is the default.
     // https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/#pipeline-run
     { attributes, kind: SpanKind.SERVER, root: true, startTime }, (rootSpan) => {
-        recordConclusion(rootSpan, workflowRun.conclusion);
+        recordConclusion(rootSpan, workflowRun.conclusion, errorClassification);
         // "Queued" span represent the time between the workflow has been started_at and
         // the first job has been picked up by a runner. Jobs are not guaranteed to be
         // ordered by start time, so take the earliest one.
@@ -77251,6 +77253,10 @@ async function run() {
         const extraAttributes = stringToRecord(getInput("extraAttributes"));
         const ghToken = getInput("githubToken") || process.env["GITHUB_TOKEN"] || "";
         const otlpInsecureSkipVerify = getBooleanInput("otlpInsecureSkipVerify");
+        const errorClassification = {
+            type: getInput("errorType"),
+            description: getInput("errorDescription"),
+        };
         if (otlpInsecureSkipVerify) {
             warning("TLS certificate verification is disabled for the OTLP exporter.");
         }
@@ -77271,7 +77277,7 @@ async function run() {
         };
         const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
         info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
-        const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels);
+        const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, errorClassification);
         setOutput("traceId", traceId);
         info(`traceId: ${traceId}`);
         info("Flush and shutdown tracer provider");

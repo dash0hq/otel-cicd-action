@@ -1,7 +1,8 @@
 import type { components } from "@octokit/openapi-types";
-import { context, SpanKind, trace } from "@opentelemetry/api";
+import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { ATTR_ERROR_TYPE } from "@opentelemetry/semantic-conventions";
 import { traceWorkflowRun } from "./workflow";
 
 function fakeWorkflowRun(overrides: Partial<components["schemas"]["workflow-run"]>) {
@@ -105,5 +106,53 @@ describe("traceWorkflowRun", () => {
     traceWorkflowRun(fakeWorkflowRun({}), [], {}, {});
 
     expect(exporter.getFinishedSpans().find((span) => span.name === "Queued")).toBeUndefined();
+  });
+
+  describe("error classification", () => {
+    const failedJob = {
+      ...fakeJob("a job", "2026-01-01T00:00:04Z"),
+      conclusion: "failure",
+    } as components["schemas"]["job"];
+    const classification = { type: "flaky_test", description: "Test suite failed on a known flaky test" };
+
+    function spanNamed(name: string) {
+      return exporter.getFinishedSpans().find((span) => span.name === name);
+    }
+
+    it("records the classification on the pipeline run span of a failed run", () => {
+      traceWorkflowRun(fakeWorkflowRun({ conclusion: "failure" }), [failedJob], {}, {}, classification);
+
+      const run = spanNamed("Test workflow");
+      expect(run?.status).toEqual({ code: SpanStatusCode.ERROR, message: classification.description });
+      expect(run?.attributes[ATTR_ERROR_TYPE]).toBe("flaky_test");
+
+      const job = spanNamed("a job");
+      expect(job?.status).toEqual({ code: SpanStatusCode.ERROR });
+      expect(job?.attributes[ATTR_ERROR_TYPE]).toBe("failure");
+    });
+
+    it("records the conclusion on the pipeline run span of a failed run without a classification", () => {
+      traceWorkflowRun(fakeWorkflowRun({ conclusion: "timed_out" }), [], {}, {});
+
+      const run = spanNamed("Test workflow");
+      expect(run?.status).toEqual({ code: SpanStatusCode.ERROR });
+      expect(run?.attributes[ATTR_ERROR_TYPE]).toBe("timed_out");
+    });
+
+    it("treats an empty classification as not set", () => {
+      traceWorkflowRun(fakeWorkflowRun({ conclusion: "failure" }), [], {}, {}, { type: "", description: "" });
+
+      const run = spanNamed("Test workflow");
+      expect(run?.status).toEqual({ code: SpanStatusCode.ERROR });
+      expect(run?.attributes[ATTR_ERROR_TYPE]).toBe("failure");
+    });
+
+    it("ignores the classification when the run did not fail", () => {
+      traceWorkflowRun(fakeWorkflowRun({ conclusion: "success" }), [], {}, {}, classification);
+
+      const run = spanNamed("Test workflow");
+      expect(run?.status).toEqual({ code: SpanStatusCode.UNSET });
+      expect(run?.attributes[ATTR_ERROR_TYPE]).toBeUndefined();
+    });
   });
 });

@@ -59,6 +59,10 @@ async function run() {
     const extraAttributes = stringToRecord(core.getInput("extraAttributes"));
     const ghToken = core.getInput("githubToken") || process.env["GITHUB_TOKEN"] || "";
     const otlpInsecureSkipVerify = core.getBooleanInput("otlpInsecureSkipVerify");
+    const errorClassification = {
+      type: core.getInput("errorType"),
+      description: core.getInput("errorDescription"),
+    };
 
     if (otlpInsecureSkipVerify) {
       core.warning("TLS certificate verification is disabled for the OTLP exporter.");
@@ -83,7 +87,7 @@ async function run() {
     const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
 
     core.info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
-    const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels);
+    const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, errorClassification);
 
     core.setOutput("traceId", traceId);
     core.info(`traceId: ${traceId}`);
