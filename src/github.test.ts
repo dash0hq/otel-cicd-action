@@ -2,7 +2,13 @@ import { jest } from "@jest/globals";
 import type { Octokit } from "./github";
 import { getWorkflowRun, listJobsForWorkflowRun } from "./github";
 
-const context = { repo: { owner: "owner", repo: "repo" } } as Parameters<typeof getWorkflowRun>[0];
+function workflowEvent(attempt: number) {
+  return {
+    repo: { owner: "owner", repo: "repo" },
+    eventName: "workflow_run",
+    payload: { workflow_run: { id: 1, run_attempt: attempt } },
+  };
+}
 
 function stubOctokit() {
   const actions = {
@@ -16,17 +22,17 @@ function stubOctokit() {
 }
 
 describe("getWorkflowRun", () => {
-  it("reads the latest attempt by default", async () => {
+  it("reads the latest attempt when the event belongs to a different run", async () => {
     const { octokit, actions } = stubOctokit();
-    const run = await getWorkflowRun(context, octokit, 1);
+    const run = await getWorkflowRun(workflowEvent(2), octokit, 42);
     expect(run.run_attempt).toBe(3);
-    expect(actions.getWorkflowRun).toHaveBeenCalledWith({ owner: "owner", repo: "repo", run_id: 1 });
+    expect(actions.getWorkflowRun).toHaveBeenCalledWith({ owner: "owner", repo: "repo", run_id: 42 });
     expect(actions.getWorkflowRunAttempt).not.toHaveBeenCalled();
   });
 
   it("reads exactly the requested attempt, even when a later one exists", async () => {
     const { octokit, actions } = stubOctokit();
-    const run = await getWorkflowRun(context, octokit, 1, 2);
+    const run = await getWorkflowRun(workflowEvent(2), octokit, 1);
     expect(run.run_attempt).toBe(2);
     expect(actions.getWorkflowRunAttempt).toHaveBeenCalledWith({
       owner: "owner",
@@ -39,13 +45,13 @@ describe("getWorkflowRun", () => {
 });
 
 describe("listJobsForWorkflowRun", () => {
-  it("lists the latest jobs by default", async () => {
+  it("lists the latest jobs when the event belongs to a different run", async () => {
     const { octokit, actions, paginate } = stubOctokit();
-    await listJobsForWorkflowRun(context, octokit, 1);
+    await listJobsForWorkflowRun(workflowEvent(2), octokit, 42);
     expect(paginate).toHaveBeenCalledWith(actions.listJobsForWorkflowRun, {
       owner: "owner",
       repo: "repo",
-      run_id: 1,
+      run_id: 42,
       filter: "latest",
       per_page: 100,
     });
@@ -56,7 +62,7 @@ describe("listJobsForWorkflowRun", () => {
     [2, 30],
   ])("lists jobs for attempt %i in pages of %i", async (attempt, pageSize) => {
     const { octokit, actions, paginate } = stubOctokit();
-    await listJobsForWorkflowRun(context, octokit, 1, attempt);
+    await listJobsForWorkflowRun(workflowEvent(attempt), octokit, 1);
     expect(paginate).toHaveBeenCalledWith(actions.listJobsForWorkflowRunAttempt, {
       owner: "owner",
       repo: "repo",

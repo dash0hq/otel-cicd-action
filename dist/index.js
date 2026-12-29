@@ -33678,7 +33678,12 @@ async function mapWithConcurrency(items, fn) {
     await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_REQUESTS, items.length) }, worker));
     return results;
 }
-async function getWorkflowRun(context, octokit, runId, runAttempt) {
+function triggeringAttempt(context, runId) {
+    const run = context.payload["workflow_run"];
+    return context.eventName === "workflow_run" && run?.id === runId ? run.run_attempt : undefined;
+}
+async function getWorkflowRun(context, octokit, runId) {
+    const runAttempt = triggeringAttempt(context, runId);
     if (runAttempt !== undefined) {
         const res = await octokit.rest.actions.getWorkflowRunAttempt({
             ...context.repo,
@@ -33693,7 +33698,8 @@ async function getWorkflowRun(context, octokit, runId, runAttempt) {
     });
     return res.data;
 }
-async function listJobsForWorkflowRun(context, octokit, runId, runAttempt) {
+async function listJobsForWorkflowRun(context, octokit, runId) {
+    const runAttempt = triggeringAttempt(context, runId);
     if (runAttempt !== undefined) {
         // The jobs of exactly this attempt, whatever attempts have started since.
         return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRunAttempt, {
@@ -33707,7 +33713,7 @@ async function listJobsForWorkflowRun(context, octokit, runId, runAttempt) {
     return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
         ...context.repo,
         run_id: runId,
-        filter: "latest", // risk of missing a run if re-run happens between Action trigger and this query
+        filter: "latest",
         per_page: 100,
     });
 }
@@ -77237,12 +77243,12 @@ class DeterministicIdGenerator {
 function isOctokitError(err) {
     return !!err && typeof err === "object" && "status" in err;
 }
-async function fetchGithub(token, runId, runAttempt) {
+async function fetchGithub(token, runId) {
     const octokit = getOctokit(token);
     info(`Get workflow run for ${runId}`);
-    const workflowRun = await getWorkflowRun(context$1, octokit, runId, runAttempt);
+    const workflowRun = await getWorkflowRun(context$1, octokit, runId);
     info("Get jobs");
-    const jobs = await listJobsForWorkflowRun(context$1, octokit, runId, runAttempt);
+    const jobs = await listJobsForWorkflowRun(context$1, octokit, runId);
     info("Get job annotations");
     const jobsId = (jobs ?? []).map((job) => job.id);
     let jobAnnotations = {};
@@ -77273,23 +77279,12 @@ async function fetchGithub(token, runId, runAttempt) {
     }
     return { workflowRun, jobs, jobAnnotations, prLabels };
 }
-function parseRunAttempt(input) {
-    if (input === "") {
-        return undefined;
-    }
-    const attempt = Number(input);
-    if (!Number.isInteger(attempt) || attempt < 1) {
-        throw new Error(`runAttempt must be a positive integer, got "${input}"`);
-    }
-    return attempt;
-}
 async function run() {
     try {
         const otlpEndpoint = getInput("otlpEndpoint");
         const otlpHeaders = getInput("otlpHeaders");
         const otelServiceName = getInput("otelServiceName") || process.env["OTEL_SERVICE_NAME"] || "";
         const runId = Number.parseInt(getInput("runId") || `${context$1.runId}`, 10);
-        const runAttempt = parseRunAttempt(getInput("runAttempt"));
         const extraAttributes = stringToRecord(getInput("extraAttributes"));
         const ghToken = getInput("githubToken") || process.env["GITHUB_TOKEN"] || "";
         const otlpInsecureSkipVerify = getBooleanInput("otlpInsecureSkipVerify");
@@ -77297,7 +77292,7 @@ async function run() {
             warning("TLS certificate verification is disabled for the OTLP exporter.");
         }
         info("Use Github API to fetch workflow data");
-        const { workflowRun, jobs, jobAnnotations, prLabels } = await fetchGithub(ghToken, runId, runAttempt);
+        const { workflowRun, jobs, jobAnnotations, prLabels } = await fetchGithub(ghToken, runId);
         info(`Create tracer provider for ${otlpEndpoint}`);
         const attributes = {
             [ATTR_SERVICE_NAME]: otelServiceName || workflowRun.name || `${workflowRun.workflow_id}`,
