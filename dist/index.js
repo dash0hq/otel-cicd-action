@@ -33700,7 +33700,8 @@ async function listJobsForWorkflowRun(context, octokit, runId, runAttempt) {
             ...context.repo,
             run_id: runId,
             attempt_number: runAttempt,
-            per_page: 100,
+            // Large reruns can return GitHub 502s at 100 jobs per page.
+            per_page: runAttempt > 1 ? 30 : 100,
         });
     }
     return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {

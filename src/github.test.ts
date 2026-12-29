@@ -51,15 +51,18 @@ describe("listJobsForWorkflowRun", () => {
     });
   });
 
-  it("lists the jobs of exactly the requested attempt", async () => {
+  it.each([
+    [1, 100],
+    [2, 30],
+  ])("lists jobs for attempt %i in pages of %i", async (attempt, pageSize) => {
     const { octokit, actions, paginate } = stubOctokit();
-    await listJobsForWorkflowRun(context, octokit, 1, 2);
+    await listJobsForWorkflowRun(context, octokit, 1, attempt);
     expect(paginate).toHaveBeenCalledWith(actions.listJobsForWorkflowRunAttempt, {
       owner: "owner",
       repo: "repo",
       run_id: 1,
-      attempt_number: 2,
-      per_page: 100,
+      attempt_number: attempt,
+      per_page: pageSize,
     });
   });
 });
