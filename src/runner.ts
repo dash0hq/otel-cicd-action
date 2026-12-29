@@ -95,14 +95,13 @@ async function run() {
     const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
 
     core.info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
-    const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels);
-
-    core.setOutput("traceId", traceId);
-    core.info(`traceId: ${traceId}`);
-
-    core.info("Flush and shutdown tracer provider");
-    await provider.forceFlush();
-    await provider.shutdown();
+    try {
+      const traceId = await traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, () => provider.forceFlush());
+      core.setOutput("traceId", traceId);
+      core.info(`traceId: ${traceId}`);
+    } finally {
+      await provider.shutdown();
+    }
     core.info("Provider shutdown");
   } catch (error) {
     const message = error instanceof Error ? error : JSON.stringify(error);

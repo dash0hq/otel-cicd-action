@@ -25,7 +25,8 @@ function traceWorkflowRun(
   workflowRun: components["schemas"]["workflow-run"],
   jobs: components["schemas"]["job"][],
   jobAnnotations: Record<number, components["schemas"]["check-annotation"][]>,
-  prLabels: Record<number, string[]>
+  prLabels: Record<number, string[]>,
+  flush: () => Promise<void>
 ) {
   const tracer = trace.getTracer("otel-cicd-action");
 
@@ -38,7 +39,7 @@ function traceWorkflowRun(
     // the job and step spans below — SHOULD be INTERNAL, which is the default.
     // https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/#pipeline-run
     { attributes, kind: SpanKind.SERVER, root: true, startTime },
-    (rootSpan) => {
+    async (rootSpan) => {
       recordConclusion(rootSpan, workflowRun.conclusion);
 
       // "Queued" span represent the time between the workflow has been started_at and
@@ -51,11 +52,24 @@ function traceWorkflowRun(
         queuedSpan.end(new Date(Math.max(startTime.getTime(), Math.min(...jobStartTimes))));
       }
 
+      // Drain before the SDK starts a background export at 512 spans. Count skipped steps conservatively.
+      let pending = jobStartTimes.length > 0 ? 1 : 0;
+      function flushIfNeeded() {
+        pending++;
+        if (pending >= 500) {
+          pending = 0;
+          return flush();
+        }
+        return undefined;
+      }
+
       for (const job of jobs) {
-        traceJob(job, jobAnnotations[job.id]);
+        await traceJob(job, jobAnnotations[job.id], flushIfNeeded);
+        await flushIfNeeded();
       }
 
       rootSpan.end(new Date(workflowRun.updated_at));
+      await flush();
       return rootSpan.spanContext().traceId;
     }
   );

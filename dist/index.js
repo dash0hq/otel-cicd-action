@@ -36133,7 +36133,7 @@ function stepToAttributes(step) {
     };
 }
 
-function traceJob(job, annotations) {
+async function traceJob(job, annotations, flushIfNeeded) {
     const tracer = trace.getTracer("otel-cicd-action");
     if (!job.completed_at) {
         info(`Job ${job.id} is not completed yet`);
@@ -36145,10 +36145,11 @@ function traceJob(job, annotations) {
         ...jobToAttributes(job),
         ...annotationsToAttributes(annotations),
     };
-    tracer.startActiveSpan(job.name, { attributes, startTime }, (span) => {
+    await tracer.startActiveSpan(job.name, { attributes, startTime }, async (span) => {
         recordConclusion(span, job.conclusion);
         for (const step of job.steps ?? []) {
             traceStep(step);
+            await flushIfNeeded();
         }
         // Some skipped and post jobs return completed_at dates that are older than started_at
         span.end(new Date(Math.max(startTime.getTime(), completedTime.getTime())));
@@ -36231,7 +36232,7 @@ function annotationsToAttributes(annotations) {
     return attributes;
 }
 
-function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
+function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, flush) {
     const tracer = trace.getTracer("otel-cicd-action");
     const startTime = new Date(workflowRun.run_started_at ?? workflowRun.created_at);
     const attributes = workflowRunToAttributes(workflowRun, prLabels);
@@ -36239,7 +36240,7 @@ function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
     // The pipeline run span kind SHOULD be SERVER, while its task run spans —
     // the job and step spans below — SHOULD be INTERNAL, which is the default.
     // https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/#pipeline-run
-    { attributes, kind: SpanKind.SERVER, root: true, startTime }, (rootSpan) => {
+    { attributes, kind: SpanKind.SERVER, root: true, startTime }, async (rootSpan) => {
         recordConclusion(rootSpan, workflowRun.conclusion);
         // "Queued" span represent the time between the workflow has been started_at and
         // the first job has been picked up by a runner. Jobs are not guaranteed to be
@@ -36249,10 +36250,22 @@ function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
             const queuedSpan = tracer.startSpan("Queued", { startTime }, context.active());
             queuedSpan.end(new Date(Math.max(startTime.getTime(), Math.min(...jobStartTimes))));
         }
+        // Drain before the SDK starts a background export at 512 spans. Count skipped steps conservatively.
+        let pending = jobStartTimes.length > 0 ? 1 : 0;
+        function flushIfNeeded() {
+            pending++;
+            if (pending >= 500) {
+                pending = 0;
+                return flush();
+            }
+            return undefined;
+        }
         for (const job of jobs) {
-            traceJob(job, jobAnnotations[job.id]);
+            await traceJob(job, jobAnnotations[job.id], flushIfNeeded);
+            await flushIfNeeded();
         }
         rootSpan.end(new Date(workflowRun.updated_at));
+        await flush();
         return rootSpan.spanContext().traceId;
     });
 }
@@ -77300,12 +77313,14 @@ async function run() {
         };
         const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
         info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
-        const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels);
-        setOutput("traceId", traceId);
-        info(`traceId: ${traceId}`);
-        info("Flush and shutdown tracer provider");
-        await provider.forceFlush();
-        await provider.shutdown();
+        try {
+            const traceId = await traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, () => provider.forceFlush());
+            setOutput("traceId", traceId);
+            info(`traceId: ${traceId}`);
+        }
+        finally {
+            await provider.shutdown();
+        }
         info("Provider shutdown");
     }
     catch (error) {
