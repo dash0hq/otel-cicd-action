@@ -1,3 +1,4 @@
+import * as core from "@actions/core";
 import type { components } from "@octokit/openapi-types";
 import { type Attributes, context, SpanKind, trace } from "@opentelemetry/api";
 import {
@@ -18,6 +19,7 @@ import {
   CICD_PIPELINE_RUN_STATE_VALUE_FINALIZING,
   CICD_PIPELINE_RUN_STATE_VALUE_PENDING,
 } from "@opentelemetry/semantic-conventions/incubating";
+import { formatError } from "../error";
 import { traceJob } from "./job";
 import { recordConclusion } from "./status";
 
@@ -26,7 +28,8 @@ function traceWorkflowRun(
   jobs: components["schemas"]["job"][],
   jobAnnotations: Record<number, components["schemas"]["check-annotation"][]>,
   prLabels: Record<number, string[]>,
-  flush: () => Promise<void>
+  flush: () => Promise<void>,
+  flushThreshold = 500
 ) {
   const tracer = trace.getTracer("otel-cicd-action");
 
@@ -52,24 +55,43 @@ function traceWorkflowRun(
         queuedSpan.end(new Date(Math.max(startTime.getTime(), Math.min(...jobStartTimes))));
       }
 
-      // Drain before the SDK starts a background export at 512 spans. Count skipped steps conservatively.
+      // A failed batch must not stop tracing: keep going so the root span is still exported,
+      // and report the first failure once the whole trace has been attempted.
+      let flushError: unknown;
+      async function safeFlush() {
+        try {
+          await flush();
+        } catch (error) {
+          flushError ??= error;
+          core.warning(`Failed to export spans: ${formatError(error)}`);
+        }
+      }
+
+      // Drain before the SDK starts a background export or drops spans from a full queue.
+      // Count skipped steps conservatively.
       let pending = jobStartTimes.length > 0 ? 1 : 0;
       function flushIfNeeded() {
         pending++;
-        if (pending >= 500) {
+        if (pending >= flushThreshold) {
           pending = 0;
-          return flush();
+          return safeFlush();
         }
         return undefined;
       }
 
-      for (const job of jobs) {
-        await traceJob(job, jobAnnotations[job.id], flushIfNeeded);
-        await flushIfNeeded();
+      try {
+        for (const job of jobs) {
+          await traceJob(job, jobAnnotations[job.id], flushIfNeeded);
+          await flushIfNeeded();
+        }
+      } finally {
+        rootSpan.end(new Date(workflowRun.updated_at));
       }
 
-      rootSpan.end(new Date(workflowRun.updated_at));
-      await flush();
+      await safeFlush();
+      if (flushError !== undefined) {
+        throw flushError;
+      }
       return rootSpan.spanContext().traceId;
     }
   );

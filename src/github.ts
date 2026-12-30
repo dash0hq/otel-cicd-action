@@ -45,7 +45,15 @@ async function getWorkflowRun(context: Context, octokit: Octokit, runId: number)
   return res.data;
 }
 
-async function listJobsForWorkflowRun(context: Context, octokit: Octokit, runId: number) {
+// Large reruns can return GitHub 502s at 100 jobs per page.
+function jobsPageSize(runAttempt: number | undefined) {
+  return (runAttempt ?? 1) > 1 ? 30 : 100;
+}
+
+/**
+ * @param latestAttempt the run_attempt of the run fetched with getWorkflowRun, used to size pages
+ */
+async function listJobsForWorkflowRun(context: Context, octokit: Octokit, runId: number, latestAttempt?: number) {
   const runAttempt = triggeringAttempt(context, runId);
   if (runAttempt !== undefined) {
     // The jobs of exactly this attempt, whatever attempts have started since.
@@ -53,15 +61,16 @@ async function listJobsForWorkflowRun(context: Context, octokit: Octokit, runId:
       ...context.repo,
       run_id: runId,
       attempt_number: runAttempt,
-      // Large reruns can return GitHub 502s at 100 jobs per page.
-      per_page: runAttempt > 1 ? 30 : 100,
+      per_page: jobsPageSize(runAttempt),
     });
   }
+  // Fetched separately from the run: if a new attempt starts in between, the jobs can belong
+  // to a later attempt than the run attributes.
   return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
     ...context.repo,
     run_id: runId,
     filter: "latest",
-    per_page: 100,
+    per_page: jobsPageSize(latestAttempt),
   });
 }
 

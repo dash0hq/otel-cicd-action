@@ -57,6 +57,18 @@ describe("listJobsForWorkflowRun", () => {
     });
   });
 
+  it("lists the latest jobs of a rerun in smaller pages", async () => {
+    const { octokit, actions, paginate } = stubOctokit();
+    await listJobsForWorkflowRun(workflowEvent(2), octokit, 42, 3);
+    expect(paginate).toHaveBeenCalledWith(actions.listJobsForWorkflowRun, {
+      owner: "owner",
+      repo: "repo",
+      run_id: 42,
+      filter: "latest",
+      per_page: 30,
+    });
+  });
+
   it.each([
     [1, 100],
     [2, 30],

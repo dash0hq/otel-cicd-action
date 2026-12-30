@@ -4,9 +4,10 @@ import type { RequestError } from "@octokit/request-error";
 import type { Attributes } from "@opentelemetry/api";
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions";
 import { ATTR_SERVICE_INSTANCE_ID, ATTR_SERVICE_NAMESPACE } from "@opentelemetry/semantic-conventions/incubating";
+import { formatError } from "./error";
 import { getJobsAnnotations, getPRsLabels, getWorkflowRun, listJobsForWorkflowRun } from "./github";
 import { traceWorkflowRun } from "./trace/workflow";
-import { createTracerProvider, stringToRecord } from "./tracer";
+import { createTracerProvider, flushThreshold, stringToRecord } from "./tracer";
 
 function isOctokitError(err: unknown): err is RequestError {
   return !!err && typeof err === "object" && "status" in err;
@@ -19,7 +20,7 @@ async function fetchGithub(token: string, runId: number) {
   const workflowRun = await getWorkflowRun(context, octokit, runId);
 
   core.info("Get jobs");
-  const jobs = await listJobsForWorkflowRun(context, octokit, runId);
+  const jobs = await listJobsForWorkflowRun(context, octokit, runId, workflowRun.run_attempt);
 
   core.info("Get job annotations");
   const jobsId = (jobs ?? []).map((job) => job.id);
@@ -83,17 +84,31 @@ async function run() {
     const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
 
     core.info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
+    let traceId: string;
     try {
-      const traceId = await traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, () => provider.forceFlush());
-      core.setOutput("traceId", traceId);
-      core.info(`traceId: ${traceId}`);
-    } finally {
-      await provider.shutdown();
+      traceId = await traceWorkflowRun(
+        workflowRun,
+        jobs,
+        jobAnnotations,
+        prLabels,
+        () => provider.forceFlush(),
+        flushThreshold()
+      );
+    } catch (error) {
+      // Report where tracing broke, not a follow-up failure of the final export.
+      try {
+        await provider.shutdown();
+      } catch (shutdownError) {
+        core.warning(`Failed to shut down the tracer provider: ${formatError(shutdownError)}`);
+      }
+      throw error;
     }
+    core.setOutput("traceId", traceId);
+    core.info(`traceId: ${traceId}`);
+    await provider.shutdown();
     core.info("Provider shutdown");
   } catch (error) {
-    const message = error instanceof Error ? error : JSON.stringify(error);
-    core.setFailed(message);
+    core.setFailed(error instanceof Error ? error : formatError(error));
   }
 }
 

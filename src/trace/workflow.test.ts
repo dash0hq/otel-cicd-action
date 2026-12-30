@@ -76,6 +76,53 @@ describe("traceWorkflowRun", () => {
     expect(spans.filter((span) => !span.parentSpanContext).map((span) => span.name)).toEqual(["Test workflow"]);
   });
 
+  it("still exports the root span when one export batch fails, then reports the failure", async () => {
+    const startedAt = "2026-01-01T00:00:04Z";
+    const jobs = Array.from({ length: 50 }, (_, id) => ({
+      ...fakeJob(`job ${id}`, startedAt),
+      id,
+      steps: Array.from({ length: 19 }, (_, number) => ({
+        name: `step ${number}`,
+        number,
+        status: "completed" as const,
+        conclusion: "success",
+        started_at: startedAt,
+        completed_at: "2026-01-01T00:00:05Z",
+      })),
+    }));
+    let calls = 0;
+    const flakyFlush = async () => {
+      calls++;
+      if (calls === 1) {
+        throw [new Error("export failed")];
+      }
+      await provider.forceFlush();
+    };
+
+    await expect(traceWorkflowRun(fakeWorkflowRun({}), jobs, {}, {}, flakyFlush, 100)).rejects.toEqual([
+      new Error("export failed"),
+    ]);
+
+    const spans = exporter.getFinishedSpans();
+    expect(calls).toBeGreaterThan(2);
+    expect(spans).toHaveLength(1002);
+    expect(spans.filter((span) => !span.parentSpanContext).map((span) => span.name)).toEqual(["Test workflow"]);
+  });
+
+  it("flushes every flushThreshold spans", async () => {
+    const jobs = Array.from({ length: 30 }, (_, id) => ({ ...fakeJob(`job ${id}`, "2026-01-01T00:00:04Z"), id }));
+    let calls = 0;
+    const countingFlush = async () => {
+      calls++;
+      await provider.forceFlush();
+    };
+
+    await traceWorkflowRun(fakeWorkflowRun({}), jobs, {}, {}, countingFlush, 10);
+
+    // Queued + 30 jobs = 31 spans: 3 threshold flushes and the final one
+    expect(calls).toBe(4);
+  });
+
   it("ends the Queued span at the earliest job start time", async () => {
     // Jobs are deliberately not ordered by start time: the API does not guarantee it
     const jobs = [fakeJob("late job", "2026-01-01T00:00:10Z"), fakeJob("early job", "2026-01-01T00:00:04Z")];

@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When `runId` matches the triggering `workflow_run`, export the attempt from the event and its jobs
   even if a rerun has already started. Other runs still use the latest attempt.
+- Keep tracing when one span export fails, so the workflow root span is still exported, and report
+  export errors with their messages instead of `[{}]`.
+- Flush often enough for smaller `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` settings.
 
 ## [4.2.0] - 2026-09-18
 

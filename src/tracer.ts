@@ -30,6 +30,22 @@ function stringToRecord(s: string) {
   return record;
 }
 
+function positiveIntFromEnv(name: string, defaultValue: number) {
+  const value = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(value) && value > 0 ? value : defaultValue;
+}
+
+/**
+ * How many spans can be created between two flushes before the BatchSpanProcessor starts a
+ * background export (at maxExportBatchSize) or drops spans (at maxQueueSize). Both limits
+ * can be overridden through the standard OTEL_BSP_* environment variables.
+ */
+function flushThreshold() {
+  const maxQueueSize = positiveIntFromEnv("OTEL_BSP_MAX_QUEUE_SIZE", 2048);
+  const maxExportBatchSize = positiveIntFromEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512);
+  return Math.max(1, Math.min(500, maxQueueSize - 1, maxExportBatchSize - 1));
+}
+
 function isHttpEndpoint(endpoint: string) {
   return endpoint.startsWith("https://") || endpoint.startsWith("http://");
 }
@@ -117,4 +133,4 @@ class DeterministicIdGenerator implements IdGenerator {
   }
 }
 
-export { createTracerProvider, stringToRecord };
+export { createTracerProvider, flushThreshold, stringToRecord };
