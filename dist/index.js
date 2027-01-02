@@ -33664,6 +33664,20 @@ const ATTR_CICD_WORKER_ID = 'cicd.worker.id';
  */
 const ATTR_CICD_WORKER_NAME = 'cicd.worker.name';
 
+// forceFlush and shutdown reject with an array of errors, which JSON.stringify turns into "[{}]".
+function formatError(error) {
+    if (Array.isArray(error)) {
+        return error.map(formatError).join("; ");
+    }
+    if (error instanceof AggregateError && error.errors.length > 0) {
+        return formatError(error.errors);
+    }
+    if (error instanceof Error) {
+        return error.message || error.name;
+    }
+    return typeof error === "string" ? error : JSON.stringify(error);
+}
+
 // Modest cap to stay clear of GitHub's secondary rate limits on concurrent requests
 const MAX_CONCURRENT_REQUESTS = 8;
 async function mapWithConcurrency(items, fn) {
@@ -33678,19 +33692,51 @@ async function mapWithConcurrency(items, fn) {
     await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_REQUESTS, items.length) }, worker));
     return results;
 }
+function triggeringAttempt(context, runId) {
+    const run = context.payload["workflow_run"];
+    return context.eventName === "workflow_run" && run?.id === runId ? run.run_attempt : undefined;
+}
 async function getWorkflowRun(context, octokit, runId) {
+    const runAttempt = triggeringAttempt(context, runId);
+    if (runAttempt !== undefined) {
+        const res = await octokit.rest.actions.getWorkflowRunAttempt({
+            ...context.repo,
+            run_id: runId,
+            attempt_number: runAttempt,
+        });
+        return res.data;
+    }
     const res = await octokit.rest.actions.getWorkflowRun({
         ...context.repo,
         run_id: runId,
     });
     return res.data;
 }
-async function listJobsForWorkflowRun(context, octokit, runId) {
+// Large reruns can return GitHub 502s at 100 jobs per page.
+function jobsPageSize(runAttempt) {
+    return (runAttempt ?? 1) > 1 ? 30 : 100;
+}
+/**
+ * @param latestAttempt the run_attempt of the run fetched with getWorkflowRun, used to size pages
+ */
+async function listJobsForWorkflowRun(context, octokit, runId, latestAttempt) {
+    const runAttempt = triggeringAttempt(context, runId);
+    if (runAttempt !== undefined) {
+        // The jobs of exactly this attempt, whatever attempts have started since.
+        return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRunAttempt, {
+            ...context.repo,
+            run_id: runId,
+            attempt_number: runAttempt,
+            per_page: jobsPageSize(runAttempt),
+        });
+    }
+    // Fetched separately from the run: if a new attempt starts in between, the jobs can belong
+    // to a later attempt than the run attributes.
     return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
         ...context.repo,
         run_id: runId,
-        filter: "latest", // risk of missing a run if re-run happens between Action trigger and this query
-        per_page: 100,
+        filter: "latest",
+        per_page: jobsPageSize(latestAttempt),
     });
 }
 async function getJobsAnnotations(context, octokit, jobIds) {
@@ -36115,7 +36161,7 @@ function stepToAttributes(step) {
     };
 }
 
-function traceJob(job, annotations) {
+async function traceJob(job, annotations, flushIfNeeded) {
     const tracer = trace.getTracer("otel-cicd-action");
     if (!job.completed_at) {
         info(`Job ${job.id} is not completed yet`);
@@ -36127,10 +36173,11 @@ function traceJob(job, annotations) {
         ...jobToAttributes(job),
         ...annotationsToAttributes(annotations),
     };
-    tracer.startActiveSpan(job.name, { attributes, startTime }, (span) => {
+    await tracer.startActiveSpan(job.name, { attributes, startTime }, async (span) => {
         recordConclusion(span, job.conclusion);
         for (const step of job.steps ?? []) {
             traceStep(step);
+            await flushIfNeeded();
         }
         // Some skipped and post jobs return completed_at dates that are older than started_at
         span.end(new Date(Math.max(startTime.getTime(), completedTime.getTime())));
@@ -36213,7 +36260,7 @@ function annotationsToAttributes(annotations) {
     return attributes;
 }
 
-function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
+function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, flush, flushThreshold = 500) {
     const tracer = trace.getTracer("otel-cicd-action");
     const startTime = new Date(workflowRun.run_started_at ?? workflowRun.created_at);
     const attributes = workflowRunToAttributes(workflowRun, prLabels);
@@ -36221,7 +36268,7 @@ function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
     // The pipeline run span kind SHOULD be SERVER, while its task run spans —
     // the job and step spans below — SHOULD be INTERNAL, which is the default.
     // https://opentelemetry.io/docs/specs/semconv/cicd/cicd-spans/#pipeline-run
-    { attributes, kind: SpanKind.SERVER, root: true, startTime }, (rootSpan) => {
+    { attributes, kind: SpanKind.SERVER, root: true, startTime }, async (rootSpan) => {
         recordConclusion(rootSpan, workflowRun.conclusion);
         // "Queued" span represent the time between the workflow has been started_at and
         // the first job has been picked up by a runner. Jobs are not guaranteed to be
@@ -36231,10 +36278,42 @@ function traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels) {
             const queuedSpan = tracer.startSpan("Queued", { startTime }, context.active());
             queuedSpan.end(new Date(Math.max(startTime.getTime(), Math.min(...jobStartTimes))));
         }
-        for (const job of jobs) {
-            traceJob(job, jobAnnotations[job.id]);
+        // A failed batch must not stop tracing: keep going so the root span is still exported,
+        // and report the first failure once the whole trace has been attempted.
+        let flushError;
+        async function safeFlush() {
+            try {
+                await flush();
+            }
+            catch (error) {
+                flushError ??= error;
+                warning(`Failed to export spans: ${formatError(error)}`);
+            }
         }
-        rootSpan.end(new Date(workflowRun.updated_at));
+        // Drain before the SDK starts a background export or drops spans from a full queue.
+        // Count skipped steps conservatively.
+        let pending = jobStartTimes.length > 0 ? 1 : 0;
+        function flushIfNeeded() {
+            pending++;
+            if (pending >= flushThreshold) {
+                pending = 0;
+                return safeFlush();
+            }
+            return undefined;
+        }
+        try {
+            for (const job of jobs) {
+                await traceJob(job, jobAnnotations[job.id], flushIfNeeded);
+                await flushIfNeeded();
+            }
+        }
+        finally {
+            rootSpan.end(new Date(workflowRun.updated_at));
+        }
+        await safeFlush();
+        if (flushError !== undefined) {
+            throw flushError;
+        }
         return rootSpan.spanContext().traceId;
     });
 }
@@ -77128,6 +77207,20 @@ function stringToRecord(s) {
     }
     return record;
 }
+function positiveIntFromEnv(name, defaultValue) {
+    const value = Number.parseInt(process.env[name] ?? "", 10);
+    return Number.isFinite(value) && value > 0 ? value : defaultValue;
+}
+/**
+ * How many spans can be created between two flushes before the BatchSpanProcessor starts a
+ * background export (at maxExportBatchSize) or drops spans (at maxQueueSize). Both limits
+ * can be overridden through the standard OTEL_BSP_* environment variables.
+ */
+function flushThreshold() {
+    const maxQueueSize = positiveIntFromEnv("OTEL_BSP_MAX_QUEUE_SIZE", 2048);
+    const maxExportBatchSize = positiveIntFromEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512);
+    return Math.max(1, Math.min(500, maxQueueSize - 1, maxExportBatchSize - 1));
+}
 function isHttpEndpoint(endpoint) {
     return endpoint.startsWith("https://") || endpoint.startsWith("http://");
 }
@@ -77211,7 +77304,7 @@ async function fetchGithub(token, runId) {
     info(`Get workflow run for ${runId}`);
     const workflowRun = await getWorkflowRun(context$1, octokit, runId);
     info("Get jobs");
-    const jobs = await listJobsForWorkflowRun(context$1, octokit, runId);
+    const jobs = await listJobsForWorkflowRun(context$1, octokit, runId, workflowRun.run_attempt);
     info("Get job annotations");
     const jobsId = (jobs ?? []).map((job) => job.id);
     let jobAnnotations = {};
@@ -77271,17 +77364,27 @@ async function run() {
         };
         const provider = createTracerProvider(otlpEndpoint, otlpHeaders, attributes, otlpInsecureSkipVerify);
         info(`Trace workflow run for ${runId} and export to ${otlpEndpoint}`);
-        const traceId = traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels);
+        let traceId;
+        try {
+            traceId = await traceWorkflowRun(workflowRun, jobs, jobAnnotations, prLabels, () => provider.forceFlush(), flushThreshold());
+        }
+        catch (error) {
+            // Report where tracing broke, not a follow-up failure of the final export.
+            try {
+                await provider.shutdown();
+            }
+            catch (shutdownError) {
+                warning(`Failed to shut down the tracer provider: ${formatError(shutdownError)}`);
+            }
+            throw error;
+        }
         setOutput("traceId", traceId);
         info(`traceId: ${traceId}`);
-        info("Flush and shutdown tracer provider");
-        await provider.forceFlush();
         await provider.shutdown();
         info("Provider shutdown");
     }
     catch (error) {
-        const message = error instanceof Error ? error : JSON.stringify(error);
-        setFailed(message);
+        setFailed(error instanceof Error ? error : formatError(error));
     }
 }
 

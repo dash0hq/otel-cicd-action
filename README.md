@@ -55,6 +55,8 @@ jobs:
           runId: ${{ github.event.workflow_run.id }}
 ```
 
+When `runId` matches the triggering `workflow_run`, the action exports that attempt even if a rerun has already started. Otherwise it exports the latest attempt.
+
 ### Inside an existing workflow
 
 ```yaml

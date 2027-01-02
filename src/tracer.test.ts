@@ -5,7 +5,7 @@ import type { Attributes } from "@opentelemetry/api";
 import type { BasicTracerProvider, ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions";
 import { ATTR_SERVICE_INSTANCE_ID, ATTR_SERVICE_NAMESPACE } from "@opentelemetry/semantic-conventions/incubating";
-import { createTracerProvider, stringToRecord } from "./tracer";
+import { createTracerProvider, flushThreshold, stringToRecord } from "./tracer";
 
 describe("createTracerProvider", () => {
   let provider: BasicTracerProvider;
@@ -96,5 +96,28 @@ describe("stringToRecord", () => {
   it("should parse base64 encoded header with =", () => {
     const headers = stringToRecord("aaa=bnVsbA==");
     expect(headers).toEqual({ aaa: "bnVsbA==" });
+  });
+});
+
+describe("flushThreshold", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(process.env, "OTEL_BSP_MAX_QUEUE_SIZE");
+    Reflect.deleteProperty(process.env, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE");
+  });
+
+  it("stays below the default export batch size", () => {
+    expect(flushThreshold()).toBe(500);
+  });
+
+  it("follows a smaller queue or export batch size from the environment", () => {
+    process.env["OTEL_BSP_MAX_QUEUE_SIZE"] = "256";
+    expect(flushThreshold()).toBe(255);
+    process.env["OTEL_BSP_MAX_EXPORT_BATCH_SIZE"] = "100";
+    expect(flushThreshold()).toBe(99);
+  });
+
+  it("ignores invalid values", () => {
+    process.env["OTEL_BSP_MAX_QUEUE_SIZE"] = "nope";
+    expect(flushThreshold()).toBe(500);
   });
 });

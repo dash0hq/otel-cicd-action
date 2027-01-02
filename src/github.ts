@@ -2,7 +2,7 @@ import type { context } from "@actions/github";
 import type { GitHub } from "@actions/github/lib/utils";
 import type { components } from "@octokit/openapi-types";
 
-type Context = typeof context;
+type Context = Pick<typeof context, "repo" | "eventName" | "payload">;
 type Octokit = InstanceType<typeof GitHub>;
 
 // Modest cap to stay clear of GitHub's secondary rate limits on concurrent requests
@@ -23,7 +23,21 @@ async function mapWithConcurrency<T, R>(items: T[], fn: (item: T) => Promise<R>)
   return results;
 }
 
+function triggeringAttempt(context: Context, runId: number): number | undefined {
+  const run = context.payload["workflow_run"];
+  return context.eventName === "workflow_run" && run?.id === runId ? run.run_attempt : undefined;
+}
+
 async function getWorkflowRun(context: Context, octokit: Octokit, runId: number) {
+  const runAttempt = triggeringAttempt(context, runId);
+  if (runAttempt !== undefined) {
+    const res = await octokit.rest.actions.getWorkflowRunAttempt({
+      ...context.repo,
+      run_id: runId,
+      attempt_number: runAttempt,
+    });
+    return res.data;
+  }
   const res = await octokit.rest.actions.getWorkflowRun({
     ...context.repo,
     run_id: runId,
@@ -31,12 +45,32 @@ async function getWorkflowRun(context: Context, octokit: Octokit, runId: number)
   return res.data;
 }
 
-async function listJobsForWorkflowRun(context: Context, octokit: Octokit, runId: number) {
+// Large reruns can return GitHub 502s at 100 jobs per page.
+function jobsPageSize(runAttempt: number | undefined) {
+  return (runAttempt ?? 1) > 1 ? 30 : 100;
+}
+
+/**
+ * @param latestAttempt the run_attempt of the run fetched with getWorkflowRun, used to size pages
+ */
+async function listJobsForWorkflowRun(context: Context, octokit: Octokit, runId: number, latestAttempt?: number) {
+  const runAttempt = triggeringAttempt(context, runId);
+  if (runAttempt !== undefined) {
+    // The jobs of exactly this attempt, whatever attempts have started since.
+    return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRunAttempt, {
+      ...context.repo,
+      run_id: runId,
+      attempt_number: runAttempt,
+      per_page: jobsPageSize(runAttempt),
+    });
+  }
+  // Fetched separately from the run: if a new attempt starts in between, the jobs can belong
+  // to a later attempt than the run attributes.
   return await octokit.paginate(octokit.rest.actions.listJobsForWorkflowRun, {
     ...context.repo,
     run_id: runId,
-    filter: "latest", // risk of missing a run if re-run happens between Action trigger and this query
-    per_page: 100,
+    filter: "latest",
+    per_page: jobsPageSize(latestAttempt),
   });
 }
 

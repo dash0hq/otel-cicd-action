@@ -21,7 +21,11 @@ import {
 import { recordConclusion } from "./status";
 import { traceStep } from "./step";
 
-function traceJob(job: components["schemas"]["job"], annotations?: components["schemas"]["check-annotation"][]) {
+async function traceJob(
+  job: components["schemas"]["job"],
+  annotations: components["schemas"]["check-annotation"][] | undefined,
+  flushIfNeeded: () => Promise<void> | undefined
+) {
   const tracer = trace.getTracer("otel-cicd-action");
 
   if (!job.completed_at) {
@@ -36,11 +40,12 @@ function traceJob(job: components["schemas"]["job"], annotations?: components["s
     ...annotationsToAttributes(annotations),
   };
 
-  tracer.startActiveSpan(job.name, { attributes, startTime }, (span) => {
+  await tracer.startActiveSpan(job.name, { attributes, startTime }, async (span) => {
     recordConclusion(span, job.conclusion);
 
     for (const step of job.steps ?? []) {
       traceStep(step);
+      await flushIfNeeded();
     }
 
     // Some skipped and post jobs return completed_at dates that are older than started_at
